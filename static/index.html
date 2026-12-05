@@ -115,7 +115,19 @@ svg { display: block; }
   border: 5px solid #1a222c; box-shadow: 0 0 0 1px rgba(255,255,255,.06), 0 18px 34px -18px rgba(0,0,0,.85); }
 :root[data-theme="light"] .screen { border-color: #1f2933; }
 .screen img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity .3s; }
-.screen img.ready { opacity: 1; }.screen .placeholder { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: #5b6775; font-size: 11px; gap: 6px;
+.screen img.ready { opacity: 1; }
+#dStreamImg { object-fit: contain; background: #000; }
+.screen canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; opacity: 0; transition: opacity .3s; z-index: 1; }
+.screen canvas.ready { opacity: 1; }
+.screen video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; opacity: 0; transition: opacity .3s; z-index: 2; }
+.screen video.ready { opacity: 1; }
+.screen.video-ready canvas { opacity: 0; }
+.stream-badge { position: absolute; top: 6px; right: 6px; z-index: 2; font-size: 10px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .05em; padding: 2px 7px; border-radius: 999px; background: rgba(61,220,132,.18); color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); opacity: 0; transition: opacity .3s; }
+.stream-badge.on { opacity: 1; }
+.stream-badge.fallback { background: rgba(251,191,36,.16); color: var(--amber); border-color: color-mix(in srgb, var(--amber) 40%, transparent); }
+.screen .placeholder { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: #5b6775; font-size: 11px; gap: 6px;
   background: radial-gradient(120% 80% at 50% 0%, #142030, #070a0e); padding: 8px; }
 .screen .placeholder svg { width: 26px; height: 26px; margin: 0 auto 4px; opacity: .8; }
 
@@ -267,8 +279,9 @@ dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 14p
       <div class="hero">
         <div class="device">
           <div class="screen" id="dScreen">
-            <div class="placeholder"><div>No signal</div></div>
-            <img alt="" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+            <div class="placeholder"><div>Connecting stream…</div></div>
+            <img id="dStreamImg" alt="device screen">
+            <div class="stream-badge" id="streamBadge">live</div>
           </div>
         </div>
         <div class="hero-side">
@@ -642,46 +655,109 @@ async function loadApps() {
   } catch (e) { list.innerHTML = '<div class="muted">' + esc(e.message) + "</div>"; }
 }
 
+/* ---- live stream: WebCodecs H.264 decode (scrcpy-like) or screenshot fallback ---- */
+const Stream = {
+  serial: null,
+  img: null,
+  loadTimer: null,
+};
+
+function setStreamBadge(kind) {
+  const b = $("#streamBadge");
+  if (!b) return;
+  if (kind === "live") { b.textContent = "live"; b.className = "stream-badge on"; }
+  else if (kind === "fallback") { b.textContent = "polling"; b.className = "stream-badge on fallback"; }
+  else { b.className = "stream-badge"; }
+}
+
 function startDrawerShot() {
   stopDrawerShot();
+  const serial = state.selected;
+  if (!serial) return;
+  Stream.serial = serial;
+  const img = $("#dStreamImg");
+  Stream.img = img;
+  if (!img) return;
+
+  img.onload = () => {
+    if (Stream.serial !== serial) return;
+    img.classList.add("ready");
+    const ph = $("#dScreen .placeholder"); if (ph) ph.style.display = "none";
+    setStreamBadge("live");
+    // multipart streams keep updating in place; the onload fires once and the
+    // browser keeps swapping frames. If it never fires, fall back below.
+    if (Stream.loadTimer) { clearTimeout(Stream.loadTimer); Stream.loadTimer = null; }
+  };
+  img.onerror = () => { if (Stream.serial === serial) startFallback(serial); };
+
+  // Point the <img> at the multipart stream (native, no JS decoding).
+  img.src = "/api/devices/" + encodeURIComponent(serial) + "/mjpeg?token=" + encodeURIComponent(TOKEN) + "&t=" + Date.now();
+
+  // Watchdog: if no first frame in 2.5s, fall back to screenshot polling.
+  Stream.loadTimer = setTimeout(() => {
+    if (Stream.serial === serial && !img.classList.contains("ready")) {
+      startFallback(serial);
+    }
+  }, 2500);
+}
+
+function startFallback(serial) {
+  setStreamBadge("fallback");
+  const img = $("#dStreamImg");
+  if (!img) return;
+  try { if (Stream.loadTimer) { clearTimeout(Stream.loadTimer); Stream.loadTimer = null; } } catch (_) {}
+  try { img.onload = null; } catch (_) {}
+  img.classList.add("ready");
+  const ph = $("#dScreen .placeholder"); if (ph) ph.style.display = "none";
   const tick = async () => {
-    const serial = state.selected; if (!serial) return;
-    const img = $("#dScreen img");
-    if (!img) return;
+    if (state.selected !== serial) return;
     try {
       const res = await fetch("/api/devices/" + encodeURIComponent(serial) + "/screenshot", { headers: { "X-Token": TOKEN } });
-      if (res.status === 204) return;
-      if (res.ok) {
+      if (res.ok && res.status !== 204) {
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const old = img.dataset.url;
-        img.onload = () => { img.classList.add("ready"); if (old) URL.revokeObjectURL(old); };
-        img.dataset.url = url;
         img.src = url;
-        state.drawerShot = Date.now();
+        if (old && old.startsWith("blob:")) URL.revokeObjectURL(old);
+        img.dataset.url = url;
       }
     } catch (_) {}
-    state.shotTimer = setTimeout(tick, 700);
+    Stream.loadTimer = setTimeout(tick, 130);
   };
   tick();
 }
-function stopDrawerShot() { if (state.shotTimer) { clearTimeout(state.shotTimer); state.shotTimer = null; } }
+
+function stopDrawerShot() {
+  if (Stream.loadTimer) { clearTimeout(Stream.loadTimer); Stream.loadTimer = null; }
+  Stream.serial = null;
+  const img = $("#dStreamImg");
+  if (img) {
+    try { img.onload = null; img.onerror = null; } catch (_) {}
+    // Detach to stop the multipart download.
+    img.removeAttribute("src");
+    const old = img.dataset.url;
+    if (old && old.startsWith("blob:")) URL.revokeObjectURL(old);
+    img.dataset.url = "";
+    img.classList.remove("ready");
+  }
+  setStreamBadge(null);
+}
 
 async function act(serial, action, body) {
   return api("devices/" + encodeURIComponent(serial) + "/" + action, { method: "POST", body: body || {} });
 }
 
-/* screenshot tap/swipe -> device coords */
+/* tap/swipe on the screen image -> device coords (object-fit: contain) */
 function screenCoords(ev) {
   const screen = $("#dScreen");
-  const img = $("img", screen);
+  const img = $("#dStreamImg");
   const rect = screen.getBoundingClientRect();
   const dev = state.devices.find(d => d.serial === state.selected);
   const size = (dev && dev.info && dev.info.size) || {};
-  const W = size.width || 720, H = size.height || 1280;
-  // object-fit: cover inside the screen box
+  const W = (img && img.naturalWidth) || size.width || 720;
+  const H = (img && img.naturalHeight) || size.height || 1280;
   const boxW = rect.width, boxH = rect.height;
-  const scale = Math.max(boxW / W, boxH / H);
+  const scale = Math.min(boxW / W, boxH / H);   // contain
   const drawnW = W * scale, drawnH = H * scale;
   const offX = (boxW - drawnW) / 2, offY = (boxH - drawnH) / 2;
   const x = (ev.clientX - rect.left - offX) / scale;
@@ -771,7 +847,6 @@ function bindUI() {
       else await act(state.selected, "swipe", { x1: start.x, y1: start.y, x2: end.x, y2: end.y, ms: Math.max(80, dt) });
     } catch (e) { toast("bad", "Input failed", e.message); }
     start = null;
-    state.drawerShot = 0; // force a fresh frame next tick
   });
 
   // apps

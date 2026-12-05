@@ -24,6 +24,7 @@ import base64
 import json
 import mimetypes
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -49,14 +50,80 @@ INFO_TTL = 6.0           # device health cache
 # --------------------------------------------------------------------------
 # State / caching layer
 # --------------------------------------------------------------------------
+class FrameHub:
+    """One on-device screencap loop per device, fanned out to many viewers.
+
+    Each subscriber gets the latest frame only (latest-wins) so slow clients
+    never build a backlog; the producer thread stops when the last viewer leaves.
+    """
+
+    def __init__(self, serial: str, max_fps: float = 18.0):
+        self.serial = serial
+        self.max_fps = max_fps
+        self.subs: set["queue.Queue[bytes]"] = set()
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.thread: threading.Thread | None = None
+        self.latest: bytes | None = None
+
+    def subscribe(self) -> "queue.Queue[bytes]":
+        q: "queue.Queue[bytes]" = queue.Queue(maxsize=1)
+        with self.lock:
+            self.subs.add(q)
+            if self.latest is not None:
+                _put_latest(q, self.latest)
+            if self.thread is None or not self.thread.is_alive():
+                self.stop.clear()
+                self.thread = threading.Thread(target=self._run, daemon=True)
+                self.thread.start()
+        return q
+
+    def unsubscribe(self, q: "queue.Queue[bytes]") -> None:
+        with self.lock:
+            self.subs.discard(q)
+            if not self.subs:
+                self.stop.set()
+
+    def _run(self) -> None:
+        try:
+            for frame in adbman.screencap_frames(self.serial, stop=self.stop, max_fps=self.max_fps):
+                with self.lock:
+                    self.latest = frame
+                    targets = list(self.subs)
+                for q in targets:
+                    _put_latest(q, frame)
+        except (adbman.AdbError, OSError, subprocess.SubprocessError):
+            pass
+
+
+def _put_latest(q: "queue.Queue[bytes]", frame: bytes) -> None:
+    try:
+        q.get_nowait()
+    except queue.Empty:
+        pass
+    try:
+        q.put_nowait(frame)
+    except queue.Full:
+        pass
+
+
 class Manager:
     def __init__(self, token: str, auth: str | None):
         self.token = token
         self.auth = auth
         self._shot: dict[str, tuple[float, bytes | None]] = {}
         self._info: dict[str, tuple[float, dict]] = {}
+        self._hubs: dict[str, FrameHub] = {}
         self._lock = threading.Lock()
         self.started = time.time()
+
+    def hub(self, serial: str) -> FrameHub:
+        with self._lock:
+            hub = self._hubs.get(serial)
+            if hub is None:
+                hub = FrameHub(serial)
+                self._hubs[serial] = hub
+            return hub
 
     # -- device discovery ---------------------------------------------------
     def devices(self) -> list[dict]:
@@ -109,6 +176,7 @@ class Manager:
 # --------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
     server_version = "AdbManager"
+    protocol_version = "HTTP/1.1"  # required for browser chunked streaming (live video)
     manager: Manager
 
     # keep the console quiet
@@ -138,6 +206,10 @@ class Handler(BaseHTTPRequestHandler):
     def token_ok(self) -> bool:
         supplied = self.headers.get("X-Token", "")
         return secrets.compare_digest(supplied.encode(), self.manager.token.encode())
+
+    def token_ok_query(self, query: dict) -> bool:
+        supplied = query.get("token", [""])[0]
+        return bool(supplied) and secrets.compare_digest(supplied.encode(), self.manager.token.encode())
 
     def send(self, status: int, body, content_type="application/json", extra=()):
         if isinstance(body, (dict, list)):
@@ -197,7 +269,8 @@ class Handler(BaseHTTPRequestHandler):
             html = INDEX.read_text(encoding="utf-8")
             html = html.replace("__ADBMAN_TOKEN__", self.manager.token)
             csp = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                   "img-src 'self' blob: data:; connect-src 'self'; base-uri 'none'; "
+                   "img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' ws: wss:; "
+                   "base-uri 'none'; "
                    "form-action 'none'; frame-ancestors 'none'")
             self.send(200, html, "text/html; charset=utf-8",
                       extra=(("Content-Security-Policy", csp),))
@@ -218,7 +291,8 @@ class Handler(BaseHTTPRequestHandler):
         if not path.startswith("/api/"):
             self.send(404, {"error": "not found"})
             return
-        if not self.token_ok():
+        # Accept the token from header or ?token= (needed for <img> multipart).
+        if not (self.token_ok() or self.token_ok_query(query)):
             self.send(401, {"error": "unauthorized"})
             return
 
@@ -266,12 +340,119 @@ class Handler(BaseHTTPRequestHandler):
         if action == "apps":
             self.send(200, self.app_list(serial))
             return
+        if action == "stream":
+            self.stream_video(serial, query)
+            return
+        if action == "mjpeg":
+            self.stream_mjpeg(serial)
+            return
+        if action == "touch":
+            self.send(404, {"error": "use POST"})
+            return
         self.send(404, {"error": "not found"})
 
     def app_list(self, serial: str) -> dict:
         """Third-party packages with a resolvable launcher label."""
         pkgs = adbman.installed_packages(serial, third_party_only=True)
         return {"apps": [{"package": p} for p in pkgs]}
+
+    # -- live H.264 video stream -------------------------------------------
+    def stream_video(self, serial: str, query: dict):
+        """Stream a live fragmented-MP4 of the device screen (chunked).
+
+        Pipeline: `screenrecord` (H.264) -> ffmpeg stream-copy remux to fMP4.
+        The browser feeds the chunks straight into MediaSource + SourceBuffer,
+        which is the same low-latency approach scrcpy-style viewers use. The
+        connection is closed when the client navigates away.
+        """
+        if not shutil.which("ffmpeg"):
+            self.send(501, {"error": "ffmpeg not found on server; live stream unavailable"})
+            return
+        try:
+            bit_rate = int(query.get("bit_rate", ["6000000"])[0])
+        except ValueError:
+            bit_rate = 6_000_000
+        bit_rate = max(500_000, min(bit_rate, 30_000_000))
+        try:
+            frag_ms = int(query.get("frag", ["80"])[0])
+        except ValueError:
+            frag_ms = 80
+        size = query.get("size", [None])[0]
+
+        self.send_response(200)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")  # disable nginx buffering
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        self.wfile.flush()
+
+        stop = threading.Event()
+
+        def write_chunk(data: bytes):
+            self.wfile.write(f"{len(data):X}\r\n".encode())
+            self.wfile.write(data)
+            self.wfile.write(b"\r\n")
+            self.wfile.flush()
+
+        try:
+            for chunk in adbman.fmp4_stream(serial, bit_rate=bit_rate, size=size,
+                                            frag_ms=frag_ms, stop=stop):
+                write_chunk(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            stop.set()
+        except (subprocess.SubprocessError, adbman.AdbError):
+            pass
+        finally:
+            stop.set()
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+            except OSError:
+                pass
+            self.close_connection = True
+
+    # -- live MJPEG (multipart/x-mixed-replace) ------------------------------
+    def stream_mjpeg(self, serial: str):
+        """Stream the device screen as `multipart/x-mixed-replace` JPEGs/PNGs.
+
+        Browsers render this natively in an `<img>` tag — no JS decoding, no
+        fragment alignment issues. One shared on-device screencap loop feeds all
+        viewers of a device via a FrameHub (latest-frame-wins).
+        """
+        hub = self.manager.hub(serial)
+        boundary = "adbmframe"
+        self.send_response(200)
+        self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary}")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        q = hub.subscribe()
+        try:
+            while True:
+                try:
+                    frame = q.get(timeout=10)
+                except queue.Empty:
+                    # no new frame for a while: keep the connection alive
+                    try:
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                    except OSError:
+                        break
+                    continue
+                header = (f"--{boundary}\r\n"
+                          f"Content-Type: image/png\r\n"
+                          f"Content-Length: {len(frame)}\r\n\r\n").encode()
+                try:
+                    self.wfile.write(header)
+                    self.wfile.write(frame)
+                    self.wfile.write(b"\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    break
+        finally:
+            hub.unsubscribe(q)
 
     # -- mutations ----------------------------------------------------------
     def do_POST(self):  # noqa: N802
@@ -432,6 +613,54 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _ws_handler_factory(manager):
+    """Return an async handler for the WebSocket live-video endpoint."""
+    import asyncio
+
+    async def handler(websocket):
+        req = getattr(websocket, "request", None)
+        path = req.path if req else "/"
+        query = parse_qs(urlparse(path).query)
+        tok = query.get("token", [""])[0]
+        if not secrets.compare_digest(tok.encode(), manager.token.encode()):
+            await websocket.close(code=4401)
+            return
+        m = re.match(r"/stream/([A-Za-z0-9._:\[\]-]{1,64})", path)
+        if not m:
+            await websocket.close(code=4404)
+            return
+        serial = m.group(1)
+        loop = asyncio.get_running_loop()
+        stop = threading.Event()
+
+        def pump():
+            try:
+                for chunk in adbman.fmp4_stream(serial, frag_ms=70, stop=stop):
+                    if stop.is_set():
+                        break
+                    fut = asyncio.run_coroutine_threadsafe(websocket.send(chunk), loop)
+                    try:
+                        fut.result(timeout=10)
+                    except Exception:
+                        stop.set()
+                        break
+            except (adbman.AdbError, subprocess.SubprocessError, OSError):
+                pass
+            finally:
+                stop.set()
+
+        threading.Thread(target=pump, daemon=True).start()
+        try:
+            async for _ in websocket:
+                pass
+        except Exception:
+            pass
+        finally:
+            stop.set()
+
+    return handler
+
+
 def main(argv=None) -> int:
     if not shutil.which("adb"):
         print("adb not found in PATH", file=sys.stderr)
@@ -461,6 +690,25 @@ def main(argv=None) -> int:
     print(f"token: {token}")
     if auth:
         print(f"basic auth: {auth.split(':', 1)[0]}:****")
+
+    # Optional WebSocket live-video server on port+1 (used by the front end when
+    # available; the HTTP /stream endpoint remains as a fallback).
+    try:
+        import asyncio
+        import websockets
+        ws_port = args.port + 1
+
+        async def run_ws():
+            async with websockets.serve(_ws_handler_factory(manager), args.host, ws_port,
+                                        max_size=None):
+                print(f"live video (ws) on ws://{displayed}:{ws_port}")
+                await asyncio.Future()
+
+        threading.Thread(target=lambda: asyncio.run(run_ws()), daemon=True).start()
+    except ImportError:
+        print("note: websockets not installed; live video uses HTTP streaming only", file=sys.stderr)
+    except OSError as exc:
+        print(f"ws port {args.port + 1} unavailable: {exc}", file=sys.stderr)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

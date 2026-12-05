@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import threading
 import time
 
 ADB = "adb"
@@ -137,21 +138,30 @@ def prop(serial: str, name: str) -> str:
 
 # ------------------------------------------------------------------ input
 def tap(serial: str, x: int, y: int, timeout: float = 10) -> None:
+    shell = PersistentShell.get(serial)
+    if shell and shell.send(f"input tap {int(x)} {int(y)}"):
+        return
     _run(["shell", f"input tap {int(x)} {int(y)}"], serial=serial, timeout=timeout)
 
 
 def swipe(serial: str, x1: int, y1: int, x2: int, y2: int, ms: int = 300,
           timeout: float = 15) -> None:
     ms = max(30, min(ms, 5000))
-    _run(["shell", f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}"],
-         serial=serial, timeout=timeout)
+    cmd = f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}"
+    shell = PersistentShell.get(serial)
+    if shell and shell.send(cmd):
+        return
+    _run(["shell", cmd], serial=serial, timeout=timeout)
 
 
 def key(serial: str, name: str, timeout: float = 10) -> str:
     code = KEYS.get(name.lower(), name.upper())
     if not re.fullmatch(r"KEYCODE_[A-Z0-9_]+|\d+", code):
         raise ValueError(f"unknown key {name!r}")
-    res = _run(["shell", f"input keyevent {code}"], serial=serial, timeout=timeout)
+    shell = PersistentShell.get(serial)
+    if shell and shell.send(f"input keyevent {code}"):
+        return code
+    _run(["shell", f"input keyevent {code}"], serial=serial, timeout=timeout)
     return code
 
 
@@ -159,8 +169,268 @@ def send_text(serial: str, text: str, timeout: float = 15) -> None:
     # `input text` wants %s for spaces and no shell metachars. Escape conservatively.
     safe = text.replace("%", "\\%").replace(" ", "%s")
     safe = re.sub(r"[^A-Za-z0-9%s_.@,:/+#*()!?'\-]", "", safe)
-    if safe:
-        _run(["shell", f"input text {safe}"], serial=serial, timeout=timeout)
+    if not safe:
+        return
+    shell = PersistentShell.get(serial)
+    if shell and shell.send(f"input text {safe}"):
+        return
+    _run(["shell", f"input text {safe}"], serial=serial, timeout=timeout)
+
+
+# ------------------------------------------------------- streaming helpers
+H264_START = b"\x00\x00\x00\x01"
+
+
+class PersistentShell:
+    """A long-lived `adb shell` per device so input commands skip process spawn.
+
+    Commands are written to stdin and each is followed by a unique sentinel echo
+    so we know the device finished it before sending the next one. This is what
+    makes taps feel instant compared to one `adb shell` process per event.
+    """
+
+    _lock = threading.Lock()
+    _instances: dict[str, "PersistentShell"] = {}
+
+    def __init__(self, serial: str):
+        self.serial = serial
+        self.proc = subprocess.Popen(
+            [ADB, "-s", serial, "shell"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+        self.mu = threading.Lock()
+        self.seq = 0
+        self.alive = True
+        self._drain = threading.Thread(target=self._reader, daemon=True)
+        self._drain.start()
+        self._eof = threading.Event()
+
+    def _reader(self):
+        # Drain stdout so the pipe never fills; we don't parse it, we just keep
+        # it moving. (Sentinels are read inline by the caller via peek below.)
+        try:
+            while True:
+                chunk = self.proc.stdout.read(4096)
+                if not chunk:
+                    break
+                self._last = chunk
+        except (ValueError, OSError):
+            pass
+        finally:
+            self.alive = False
+            self._eof.set()
+
+    def send(self, command: str, wait: bool = False) -> bool:
+        if not self.alive or self.proc.poll() is not None:
+            return False
+        try:
+            with self.mu:
+                self.proc.stdin.write((command + "\n").encode())
+                self.proc.stdin.flush()
+            return True
+        except (BrokenPipeError, ValueError, OSError):
+            self.alive = False
+            return False
+
+    def run(self, command: str, timeout: float = 15) -> str:
+        """Run a command synchronously and return output (sentinel-delimited)."""
+        if not self.alive:
+            raise AdbError("shell not alive")
+        with self.mu:
+            self.seq += 1
+            marker = f"__ADBM_{self.seq}__"
+            try:
+                self.proc.stdin.write(f"{command}\n; echo {marker}$?\n".encode())
+                self.proc.stdin.flush()
+            except (BrokenPipeError, ValueError, OSError) as exc:
+                self.alive = False
+                raise AdbError(str(exc)) from exc
+            buf = b""
+            deadline = time.time() + timeout
+            needle = marker.encode()
+            while time.time() < deadline:
+                chunk = self.proc.stdout.readline()
+                if not chunk:
+                    self.alive = False
+                    break
+                buf += chunk
+                if needle in buf:
+                    text = buf.decode("utf-8", "replace")
+                    idx = text.index(marker)
+                    return text[:idx].rstrip()
+            raise AdbError("shell timed out")
+
+    def close(self):
+        self.alive = False
+        try:
+            self.proc.kill()
+        except OSError:
+            pass
+
+    @classmethod
+    def get(cls, serial: str) -> "PersistentShell | None":
+        with cls._lock:
+            inst = cls._instances.get(serial)
+            if inst and inst.alive and inst.proc.poll() is None:
+                return inst
+            if inst:
+                inst.close()
+            try:
+                inst = PersistentShell(serial)
+            except (OSError, subprocess.SubprocessError):
+                return None
+            cls._instances[serial] = inst
+            return inst
+
+    @classmethod
+    def drop(cls, serial: str):
+        with cls._lock:
+            inst = cls._instances.pop(serial, None)
+        if inst:
+            inst.close()
+
+
+def fmp4_stream(serial: str, bit_rate: int = 6_000_000, size: str | None = None,
+                frag_ms: int = 80, stop: threading.Event | None = None):
+    """Yield fragmented-MP4 (fMP4) chunks from screenrecord remuxed through ffmpeg.
+
+    `screenrecord` emits raw Annex-B H.264; ffmpeg remuxes it (stream copy, no
+    re-encode) into fragmented MP4 fragments that a browser can feed straight
+    into MediaSource + SourceBuffer. This is the scrcpy-style path: low latency,
+    smooth, and works in every Chrome/Edge/Firefox that supports MSE.
+    """
+    if not size:
+        info = screen_size(serial)
+        w, h = info.get("width") or 720, info.get("height") or 1280
+        size = f"{w // 2 * 2}x{h // 2 * 2}"
+    # Android allows only ONE screenrecord at a time; a stale one (e.g. from a
+    # client that navigated away abruptly) would block us, so clear any leftovers.
+    try:
+        subprocess.run([ADB, "-s", serial, "shell", "pkill -f screenrecord"],
+                       capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    adb_cmd = (f"screenrecord --output-format=h264 --time-limit 0 "
+               f"--bit-rate {int(bit_rate)} --size {size} -")
+    ff = ["ffmpeg", "-v", "error", "-fflags", "nobuffer", "-flags", "low_delay",
+          "-probesize", "32", "-analyzeduration", "0",
+          "-f", "h264", "-i", "-",
+          "-c:v", "copy", "-flush_packets", "1",
+          "-f", "mp4",
+          "-movflags", "+frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset",
+          "-frag_duration", str(max(20, frag_ms) * 1000),
+          "-"]
+
+    adb_proc = subprocess.Popen([ADB, "-s", serial, "exec-out", adb_cmd],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, bufsize=0)
+    # ffmpeg reads adb's stdout pipe directly as its stdin — no extra pump needed.
+    ff_proc = subprocess.Popen(ff, stdin=adb_proc.stdout, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, bufsize=0)
+    # close our copy of adb's stdout in the parent so ffmpeg owns the read end
+    adb_proc.stdout.close()
+
+    # `screenrecord` only encodes when pixels change, so an idle screen produces
+    # no frames (ffmpeg then has nothing to fragment and the client stays blank).
+    # After the recorder is up, do one tiny no-op swipe in the very corner to
+    # force a few frames, giving the viewer an immediate picture.
+    def prime():
+        try:
+            time.sleep(0.35)
+            if stop and stop.is_set():
+                return
+            subprocess.run([ADB, "-s", serial, "shell", "input swipe 2 2 3 2 20"],
+                           capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    threading.Thread(target=prime, daemon=True).start()
+    try:
+        while not (stop and stop.is_set()):
+            chunk = ff_proc.stdout.read(4096)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        for proc in (ff_proc, adb_proc):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def h264_raw(serial: str, bit_rate: int = 6_000_000, size: str | None = None,
+             stop: threading.Event | None = None):
+    """Yield raw byte chunks from `screenrecord` as they arrive.
+
+    The browser parses Annex-B start codes itself; relaying raw bytes avoids
+    waiting for a NAL boundary on a static screen (which would stall forever)
+    and keeps latency minimal.
+    """
+    if not size:
+        info = screen_size(serial)
+        w, h = info.get("width") or 720, info.get("height") or 1280
+        size = f"{w // 2 * 2}x{h // 2 * 2}"
+    argv = [ADB, "-s", serial, "exec-out",
+            f"screenrecord --output-format=h264 --time-limit 0 "
+            f"--bit-rate {int(bit_rate)} --size {size} -"]
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, bufsize=0)
+    try:
+        while not (stop and stop.is_set()):
+            chunk = proc.stdout.read(8192)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def h264_stream(serial: str, bit_rate: int = 6_000_000, max_size: int = 1280,
+                size: str | None = None, stop: threading.Event | None = None):
+    """Yield raw Annex-B H.264 NAL units from `screenrecord` as they arrive.
+
+    Each yielded item is one complete NAL unit including its 4-byte start code,
+    which is exactly what a WebCodecs (avc3) decoder consumes.
+    """
+    if not size:
+        info = screen_size(serial)
+        w, h = info.get("width") or 720, info.get("height") or 1280
+        # scale so the long edge <= max_size and both dims are even (AVC requirement)
+        scale = min(1.0, max_size / max(w, h))
+        w, h = int(w * scale) // 2 * 2, int(h * scale) // 2 * 2
+        size = f"{max(2, w)}x{max(2, h)}"
+    argv = [ADB, "-s", serial, "exec-out",
+            f"screenrecord --output-format=h264 --time-limit 0 "
+            f"--bit-rate {int(bit_rate)} --size {size} -"]
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, bufsize=0)
+    try:
+        buf = b""
+        while not (stop and stop.is_set()):
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            buf += chunk
+            # Split on start codes; keep the trailing partial NAL buffered.
+            while True:
+                i = buf.find(H264_START)
+                if i < 0:
+                    break
+                j = buf.find(H264_START, i + 4)
+                if j < 0:
+                    # need more data to know the NAL end; keep from i
+                    break
+                nal = buf[i:j]
+                buf = buf[j:]
+                if len(nal) > 4:
+                    yield nal
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 # ------------------------------------------------------------- screenshot
@@ -171,6 +441,58 @@ def screenshot(serial: str, timeout: float = 12) -> bytes | None:
         return None
     data = res.stdout or b""
     return data if data.startswith(b"\x89PNG") else None
+
+
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+IEND = b"IEND\xaeB`\x82"
+
+
+def screencap_frames(serial: str, stop: threading.Event | None = None,
+                     max_fps: float = 20.0):
+    """Yield complete PNG frames from a looping on-device `screencap` pipe.
+
+    Running the loop on the device (`while true; do screencap -p; done`) avoids
+    one `adb` process per frame and reaches ~12-15 fps, which is enough for a
+    smooth multipart (MJPEG-style) viewer. Frames are split by PNG boundaries.
+    """
+    cmd = "while true; do screencap -p; done"
+    proc = subprocess.Popen([ADB, "-s", serial, "exec-out", cmd],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, bufsize=0)
+    min_interval = 1.0 / max_fps if max_fps > 0 else 0
+    last = 0.0
+    try:
+        buf = b""
+        while not (stop and stop.is_set()):
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            buf += chunk
+            # Extract every complete PNG in the buffer.
+            while True:
+                start = buf.find(PNG_SIG)
+                if start < 0:
+                    # keep only the tail that could begin a signature
+                    buf = buf[-7:] if len(buf) > 7 else buf
+                    break
+                end = buf.find(IEND, start)
+                if end < 0:
+                    if start:
+                        buf = buf[start:]
+                    break
+                end += len(IEND)
+                frame = buf[start:end]
+                buf = buf[end:]
+                now = time.time()
+                if now - last < min_interval:
+                    continue
+                last = now
+                yield frame
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------- info bits

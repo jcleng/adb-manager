@@ -82,15 +82,33 @@ keeps the page itself private.
   | Method | Path | Purpose |
   | --- | --- | --- |
   | GET | `/api/state` | all devices + live info |
-  | GET | `/api/devices/<serial>/screenshot` | PNG frame |
+  | GET | `/api/devices/<serial>/screenshot` | single PNG frame (cards / fallback) |
+  | GET | `/api/devices/<serial>/mjpeg` | **live screen** as `multipart/x-mixed-replace` |
   | GET | `/api/devices/<serial>/info` | forced health refresh |
   | GET | `/api/devices/<serial>/packages?third=1` | installed packages |
   | POST | `/api/devices/<serial>/{tap,swipe,key,text,shell}` | input / shell |
   | POST | `/api/devices/<serial>/{launch,stop,uninstall,reboot,settings,refresh}` | app & system control |
   | POST | `/api/devices/<serial>/install` | raw APK body → `adb install -r` |
   | POST | `/api/{connect,disconnect}` | `adb connect`/`disconnect` `host:port` |
-- `static/index.html` — the whole UI: vanilla JS, polls `/api/state` every 5 s, streams the drawer
-  screenshot every ~0.7 s, maps pointer events on the screen to device tap/swipe coordinates.
+- `static/index.html` — the whole UI: vanilla JS, polls `/api/state` every 5 s, and shows the live
+  screen in the drawer via a native `<img src=…/mjpeg>` (no JS decoding).
+
+### Live screen (smoothness)
+
+The control drawer streams the device screen as **multipart `x-mixed-replace` frames**, which every
+browser renders natively in an `<img>` at ~10–15 fps — smooth enough to scroll and drag with. The
+design that matters for performance:
+
+- **One on-device `screencap` loop per device**, shared by all viewers through a `FrameHub`
+  (latest-frame-wins). Opening several browser tabs does **not** multiply adb work.
+- **Input goes through a persistent `adb shell`** (one per device), so a tap/swipe is written to the
+  shell instead of spawning a process — input latency is essentially zero, which is what makes the
+  screen feel connected to the cursor.
+- A watchdog paints one screenshot immediately and falls back to polling if the stream ever stalls,
+  so the drawer is never blank.
+
+An experimental H.264 (fragmented-MP4 over WebSocket) path is also wired in for higher-quality
+streaming; MJPEG is the default because it is universally reliable.
 
 ### Deep links
 
