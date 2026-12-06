@@ -30,7 +30,7 @@ step. Point adb at your redroid instances (or `adb connect` them in the UI) and 
 | | Feature | What you get |
 | --- | --- | --- |
 | 🖥️ | **Live dashboard** | Every adb device as a card with a refreshing screen capture plus battery, memory, resolution, uptime, IP and foreground app. |
-| 📱 | **Web control** | Click/tap and drag directly on the live screen at ~30 fps (H.264 + WebCodecs), with near-zero input latency via a persistent `adb shell`. Hardware keys, text input and edge gestures too. |
+| 📱 | **Web control** | Click/tap, drag, and **mouse-wheel to scroll** directly on the live screen at ~30 fps (H.264 + WebCodecs), with near-zero input latency via a persistent `adb shell`. Hardware keys, text input and edge gestures too. |
 | 📦 | **App management** | List third-party packages, launch / force-stop / uninstall, and drag-drop an `.apk` to install (streams straight to `adb install`). |
 | 🛠️ | **Shell** | Run `adb shell` commands with quick snippets (model, packages, battery, network, logcat…). |
 | ⚙️ | **System** | Set rotation, override resolution (and reset it), brightness, media volume, reboot. |
@@ -108,7 +108,8 @@ How it works:
   IDRs) is what gives full frame rate.
 - **Touch input:** pointer drags are injected as a live stream of `input motionevent DOWN/MOVE/UP`
   through a **persistent `adb shell`** (one per device), so the finger tracks the cursor at ~0 ms
-  send latency instead of one process (and one `swipe` command) per gesture.
+  send latency instead of one process (and one `swipe` command) per gesture. The **mouse wheel** is
+  mapped to vertical scrolling (wheel notches are coalesced into one proportional swipe).
 - **Fallbacks:** if WebCodecs is unavailable (non-secure context / old browser) or the stream stalls,
   it degrades automatically to a shared **MJPEG** (`multipart/x-mixed-replace`) view, and then to
   screenshot polling — the drawer is never blank.
