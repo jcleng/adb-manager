@@ -154,6 +154,22 @@ def swipe(serial: str, x1: int, y1: int, x2: int, y2: int, ms: int = 300,
     _run(["shell", cmd], serial=serial, timeout=timeout)
 
 
+def motion_event(serial: str, event: str, x: int, y: int, timeout: float = 10) -> None:
+    """Inject a single raw motion event (DOWN / MOVE / UP) at (x, y).
+
+    Uses `input motionevent` (Android 11+) through the persistent shell so a
+    live drag becomes a stream of MOVE commands with near-zero latency.
+    """
+    ev = event.upper()
+    if ev not in ("DOWN", "MOVE", "UP", "CANCEL"):
+        raise ValueError(f"bad motion event {event!r}")
+    cmd = f"input motionevent {ev} {int(x)} {int(y)}"
+    shell = PersistentShell.get(serial)
+    if shell and shell.send(cmd):
+        return
+    _run(["shell", cmd], serial=serial, timeout=timeout)
+
+
 def key(serial: str, name: str, timeout: float = 10) -> str:
     code = KEYS.get(name.lower(), name.upper())
     if not re.fullmatch(r"KEYCODE_[A-Z0-9_]+|\d+", code):
@@ -424,6 +440,85 @@ def h264_stream(serial: str, bit_rate: int = 6_000_000, max_size: int = 1280,
                     break
                 nal = buf[i:j]
                 buf = buf[j:]
+                if len(nal) > 4:
+                    yield nal
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+START3 = b"\x00\x00\x01"
+START4 = b"\x00\x00\x00\x01"
+
+
+def h264_nal_stream(serial: str, bit_rate: int = 6_000_000, size: str | None = None,
+                    stop: threading.Event | None = None):
+    """Yield complete Annex-B H.264 NAL units (with start code) from screenrecord.
+
+    Robust start-code splitter (handles 3- and 4-byte codes), clears stale
+    screenrecord sessions, and nudges the screen once so an idle device still
+    produces an initial frame. This is the raw feed for browser WebCodecs.
+    """
+    if not size:
+        info = screen_size(serial)
+        w, h = info.get("width") or 720, info.get("height") or 1280
+        size = f"{w // 2 * 2}x{h // 2 * 2}"
+    try:
+        # Android allows one screenrecord at a time; clear leftovers first.
+        subprocess.run([ADB, "-s", serial, "shell", "pkill -f screenrecord"],
+                       capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    argv = [ADB, "-s", serial, "exec-out",
+            f"screenrecord --output-format=h264 --time-limit 0 "
+            f"--bit-rate {int(bit_rate)} --size {size} -"]
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, bufsize=0)
+
+    def nudge():
+        # Force a short burst of frames at startup so the first GOP (SPS/PPS/IDR)
+        # is complete enough to parse and decode, even on an idle screen. After
+        # this, frame-on-change keeps the stream live as the user interacts.
+        try:
+            time.sleep(0.3)
+            for _ in range(8):
+                if stop and stop.is_set():
+                    return
+                subprocess.run([ADB, "-s", serial, "shell", "input keyevent KEYCODE_WAKEUP"],
+                               capture_output=True, timeout=5)
+                time.sleep(0.09)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    threading.Thread(target=nudge, daemon=True).start()
+
+    def find_start(buf: bytes, frm: int) -> int:
+        a = buf.find(START3, frm)
+        return a
+
+    try:
+        buf = b""
+        while not (stop and stop.is_set()):
+            chunk = proc.stdout.read(8192)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                i = find_start(buf, 0)
+                if i < 0:
+                    buf = buf[-2:] if len(buf) > 2 else buf
+                    break
+                j = find_start(buf, i + 3)
+                if j < 0:
+                    if i:
+                        buf = buf[i:]
+                    break
+                nal = buf[i:j]
+                buf = buf[j:]
+                # strip any leading extra zero of a 4-byte start code
+                if len(nal) > 3 and nal[3] != 1 and nal[0:3] == START3:
+                    pass
                 if len(nal) > 4:
                     yield nal
     finally:

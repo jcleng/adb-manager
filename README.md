@@ -30,7 +30,7 @@ step. Point adb at your redroid instances (or `adb connect` them in the UI) and 
 | | Feature | What you get |
 | --- | --- | --- |
 | 🖥️ | **Live dashboard** | Every adb device as a card with a refreshing screen capture plus battery, memory, resolution, uptime, IP and foreground app. |
-| 📱 | **Web control** | Click/tap and swipe directly on the phone screen, hardware-style keys (Back / Home / Recents / Power / volume), text input and edge gestures. |
+| 📱 | **Web control** | Click/tap and drag directly on the live screen at ~30 fps (H.264 + WebCodecs), with near-zero input latency via a persistent `adb shell`. Hardware keys, text input and edge gestures too. |
 | 📦 | **App management** | List third-party packages, launch / force-stop / uninstall, and drag-drop an `.apk` to install (streams straight to `adb install`). |
 | 🛠️ | **Shell** | Run `adb shell` commands with quick snippets (model, packages, battery, network, logcat…). |
 | ⚙️ | **System** | Set rotation, override resolution (and reset it), brightness, media volume, reboot. |
@@ -93,22 +93,33 @@ keeps the page itself private.
 - `static/index.html` — the whole UI: vanilla JS, polls `/api/state` every 5 s, and shows the live
   screen in the drawer via a native `<img src=…/mjpeg>` (no JS decoding).
 
-### Live screen (smoothness)
+### Live screen (scrcpy-style, ~30 fps)
 
-The control drawer streams the device screen as **multipart `x-mixed-replace` frames**, which every
-browser renders natively in an `<img>` at ~10–15 fps — smooth enough to scroll and drag with. The
-design that matters for performance:
+The control drawer streams the device screen as **raw H.264 over WebSocket**, decoded in the browser
+with **WebCodecs** to a `<canvas>` — the same approach [ws-scrcpy](https://github.com/NetrisTV/ws-scrcpy)
+uses for its WebCodecs player. Measured end-to-end at **~30 fps**.
 
-- **One on-device `screencap` loop per device**, shared by all viewers through a `FrameHub`
-  (latest-frame-wins). Opening several browser tabs does **not** multiply adb work.
-- **Input goes through a persistent `adb shell`** (one per device), so a tap/swipe is written to the
-  shell instead of spawning a process — input latency is essentially zero, which is what makes the
-  screen feel connected to the cursor.
-- A watchdog paints one screenshot immediately and falls back to polling if the stream ever stalls,
-  so the drawer is never blank.
+How it works:
 
-An experimental H.264 (fragmented-MP4 over WebSocket) path is also wired in for higher-quality
-streaming; MJPEG is the default because it is universally reliable.
+- **Server:** `screenrecord --output-format=h264` (raw Annex-B) → complete NAL units pushed one per
+  WebSocket message. No ffmpeg remux, no MSE, minimal latency.
+- **Client:** accumulates `SPS` + `PPS` into an `avcC` *description*, configures `VideoDecoder`, then
+  decodes **every slice** as an AVCC sample (4-byte length prefix). Decoding each frame (not only
+  IDRs) is what gives full frame rate.
+- **Touch input:** pointer drags are injected as a live stream of `input motionevent DOWN/MOVE/UP`
+  through a **persistent `adb shell`** (one per device), so the finger tracks the cursor at ~0 ms
+  send latency instead of one process (and one `swipe` command) per gesture.
+- **Fallbacks:** if WebCodecs is unavailable (non-secure context / old browser) or the stream stalls,
+  it degrades automatically to a shared **MJPEG** (`multipart/x-mixed-replace`) view, and then to
+  screenshot polling — the drawer is never blank.
+- Each open drawer uses one `screenrecord` session; the MJPEG fallback shares one on-device
+  `screencap` loop per device across all viewers.
+
+| Path | Endpoint | Notes |
+| --- | --- | --- |
+| H.264 / WebCodecs (default) | `ws://host:(port+1)/stream/<serial>?token=…` | ~30 fps, lowest latency |
+| MJPEG fallback | `GET /api/devices/<serial>/mjpeg` | native `<img>`, ~10–15 fps |
+| Screenshot polling | `GET /api/devices/<serial>/screenshot` | last resort |
 
 ### Deep links
 

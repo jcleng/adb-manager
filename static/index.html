@@ -280,7 +280,7 @@ dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 14p
         <div class="device">
           <div class="screen" id="dScreen">
             <div class="placeholder"><div>Connecting stream…</div></div>
-            <img id="dStreamImg" alt="device screen">
+            <canvas id="dCanvas" width="720" height="1280"></canvas>
             <div class="stream-badge" id="streamBadge">live</div>
           </div>
         </div>
@@ -658,14 +658,29 @@ async function loadApps() {
 /* ---- live stream: WebCodecs H.264 decode (scrcpy-like) or screenshot fallback ---- */
 const Stream = {
   serial: null,
-  img: null,
-  loadTimer: null,
+  ws: null,
+  decoder: null,
+  canvas: null,
+  ctx: null,
+  sps: null,
+  pps: null,
+  buffer: null,
+  hadIDR: false,
+  configured: false,
+  gotFrame: false,
+  watchdog: null,
+  fallbackTimer: null,
+  frameTimes: [],
 };
 
-function setStreamBadge(kind) {
+function streamSupported() {
+  return typeof window.VideoDecoder === "function" && window.isSecureContext;
+}
+
+function setStreamBadge(kind, text) {
   const b = $("#streamBadge");
   if (!b) return;
-  if (kind === "live") { b.textContent = "live"; b.className = "stream-badge on"; }
+  if (kind === "live") { b.textContent = text || "live"; b.className = "stream-badge on"; }
   else if (kind === "fallback") { b.textContent = "polling"; b.className = "stream-badge on fallback"; }
   else { b.className = "stream-badge"; }
 }
@@ -675,71 +690,159 @@ function startDrawerShot() {
   const serial = state.selected;
   if (!serial) return;
   Stream.serial = serial;
-  const img = $("#dStreamImg");
-  Stream.img = img;
-  if (!img) return;
-
-  img.onload = () => {
-    if (Stream.serial !== serial) return;
-    img.classList.add("ready");
-    const ph = $("#dScreen .placeholder"); if (ph) ph.style.display = "none";
-    setStreamBadge("live");
-    // multipart streams keep updating in place; the onload fires once and the
-    // browser keeps swapping frames. If it never fires, fall back below.
-    if (Stream.loadTimer) { clearTimeout(Stream.loadTimer); Stream.loadTimer = null; }
-  };
-  img.onerror = () => { if (Stream.serial === serial) startFallback(serial); };
-
-  // Point the <img> at the multipart stream (native, no JS decoding).
-  img.src = "/api/devices/" + encodeURIComponent(serial) + "/mjpeg?token=" + encodeURIComponent(TOKEN) + "&t=" + Date.now();
-
-  // Watchdog: if no first frame in 2.5s, fall back to screenshot polling.
-  Stream.loadTimer = setTimeout(() => {
-    if (Stream.serial === serial && !img.classList.contains("ready")) {
+  Stream.canvas = $("#dCanvas");
+  Stream.ctx = Stream.canvas.getContext("2d", { alpha: false });
+  Stream.gotFrame = false;
+  Stream.configured = false;
+  Stream.sps = Stream.pps = null; Stream.buffer = null; Stream.hadIDR = false; Stream._ts = 0;
+  Stream.frameTimes = [];
+  if (streamSupported()) {
+    startWsStream(serial);
+  } else {
+    startFallback(serial);
+  }
+  // Watchdog: if no frame shortly, degrade to polling.
+  Stream.watchdog = setTimeout(() => {
+    if (Stream.serial === serial && !Stream.gotFrame) {
+      console.debug("live stream produced no frame; falling back to polling");
       startFallback(serial);
     }
-  }, 2500);
+  }, 4000);
+}
+
+// H.264 → WebCodecs, following ws-scrcpy's proven approach:
+//  - accumulate SPS+PPS+frame NALs as raw Annex-B into one buffer
+//  - configure with codec derived from SPS (no `description`)
+//  - decode the whole access unit as a single 'key' chunk once an IDR is present
+// This avoids per-NAL AVCC/boundary mistakes and matches silent frames too.
+function nalType(nal) {
+  // nal includes a start code (00 00 01 or 00 00 00 01)
+  if (nal.length < 4) return -1;
+  let off = (nal[0] === 0 && nal[1] === 0 && nal[2] === 0 && nal[3] === 1) ? 4 : 3;
+  return nal[off] & 0x1f;
+}
+
+
+function buildAvcC(spsBody, ppsBody) {
+  const s = spsBody, p = ppsBody;
+  const out = new Uint8Array(6 + 2 + s.length + 1 + 2 + p.length);
+  let o = 0;
+  out[o++] = 1; out[o++] = s[1]; out[o++] = s[2]; out[o++] = s[3];
+  out[o++] = 0xff; out[o++] = 0xe1;
+  out[o++] = (s.length >> 8) & 0xff; out[o++] = s.length & 0xff;
+  out.set(s, o); o += s.length;
+  out[o++] = 1;
+  out[o++] = (p.length >> 8) & 0xff; out[o++] = p.length & 0xff;
+  out.set(p, o); o += p.length;
+  return out.subarray(0, o);
+}
+
+function configureDecoder(desc, codec) {
+  if (Stream.decoder) { try { Stream.decoder.close(); } catch (_) {} }
+  Stream.decoder = new VideoDecoder({
+    output: (frame) => {
+      try {
+        const c = Stream.canvas;
+        if (frame.displayWidth && (c.width !== frame.displayWidth || c.height !== frame.displayHeight)) {
+          c.width = frame.displayWidth; c.height = frame.displayHeight;
+        }
+        Stream.ctx.drawImage(frame, 0, 0);
+        if (!Stream.gotFrame) {
+          Stream.gotFrame = true;
+          c.classList.add("ready");
+          const ph = $("#dScreen .placeholder"); if (ph) ph.style.display = "none";
+          if (Stream.watchdog) { clearTimeout(Stream.watchdog); Stream.watchdog = null; }
+        }
+        const now = performance.now();
+        Stream.frameTimes.push(now);
+        while (Stream.frameTimes.length && now - Stream.frameTimes[0] > 1000) Stream.frameTimes.shift();
+      } catch (_) {}
+      frame.close();
+    },
+    error: (e) => { console.debug("decoder error", e); if (Stream.serial) startFallback(Stream.serial); },
+  });
+  Stream.decoder.configure({ codec, description: desc, optimizeForLatency: true });
+  Stream.configured = true;
+  setStreamBadge("live");
+}
+
+// Feed decoded-from-NAL slices. Params (SPS/PPS) are stored; on first slice we
+// configure with an avcC description so each subsequent slice can be decoded on
+// its own (full frame rate), unlike buffering-until-IDR which gives ~1 fps.
+function feedNal(nal) {
+  if (nal.length < 4) return;
+  let type, ps;
+  if (nal[0] === 0 && nal[1] === 0 && nal[2] === 0 && nal[3] === 1) { type = nal[4] & 0x1f; ps = 4; }
+  else if (nal[0] === 0 && nal[1] === 0 && nal[2] === 1) { type = nal[3] & 0x1f; ps = 3; }
+  else return;
+  const body = nal.subarray(ps);
+
+  if (type === 7) { Stream.sps = body; return; }
+  if (type === 8) { Stream.pps = body; return; }
+  if (type !== 1 && type !== 5) return;
+
+  if (!Stream.configured) {
+    if (!Stream.sps || !Stream.pps) return;
+    const desc = buildAvcC(Stream.sps, Stream.pps);
+    const codec = "avc1." + [desc[1], desc[2], desc[3]].map(x => x.toString(16).padStart(2, "0")).join("");
+    configureDecoder(desc, codec);
+  }
+  // AVCC sample: 4-byte length + NAL body (no start code)
+  const avcc = new Uint8Array(4 + body.length);
+  const L = body.length;
+  avcc[0] = (L >>> 24) & 0xff; avcc[1] = (L >>> 16) & 0xff;
+  avcc[2] = (L >>> 8) & 0xff; avcc[3] = L & 0xff;
+  avcc.set(body, 4);
+  Stream._ts = (Stream._ts || 0) + 33333;
+  try {
+    Stream.decoder.decode(new EncodedVideoChunk({
+      type: type === 5 ? "key" : "delta", timestamp: Stream._ts, data: avcc,
+    }));
+  } catch (_) {}
+}
+
+function startWsStream(serial) {
+  const wsPort = Number(location.port || (location.protocol === "https:" ? 443 : 80)) + 1;
+  const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.hostname + ":" + wsPort +
+    "/stream/" + encodeURIComponent(serial) + "?token=" + encodeURIComponent(TOKEN);
+  let ws;
+  try { ws = new WebSocket(url); } catch (e) { startFallback(serial); return; }
+  ws.binaryType = "arraybuffer";
+  Stream.ws = ws;
+  ws.onmessage = (ev) => {
+    if (Stream.serial !== serial) return;
+    feedNal(new Uint8Array(ev.data));
+  };
+  ws.onclose = () => { if (Stream.serial === serial && !Stream.gotFrame) startFallback(serial); };
+  ws.onerror = () => { if (Stream.serial === serial && !Stream.gotFrame) startFallback(serial); };
 }
 
 function startFallback(serial) {
   setStreamBadge("fallback");
-  const img = $("#dStreamImg");
-  if (!img) return;
-  try { if (Stream.loadTimer) { clearTimeout(Stream.loadTimer); Stream.loadTimer = null; } } catch (_) {}
-  try { img.onload = null; } catch (_) {}
-  img.classList.add("ready");
+  // Fall back to MJPEG multipart (native), simpler and always works.
+  const canvas = Stream.canvas;
+  if (canvas) { canvas.classList.add("ready"); }
   const ph = $("#dScreen .placeholder"); if (ph) ph.style.display = "none";
-  const tick = async () => {
-    if (state.selected !== serial) return;
-    try {
-      const res = await fetch("/api/devices/" + encodeURIComponent(serial) + "/screenshot", { headers: { "X-Token": TOKEN } });
-      if (res.ok && res.status !== 204) {
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const old = img.dataset.url;
-        img.src = url;
-        if (old && old.startsWith("blob:")) URL.revokeObjectURL(old);
-        img.dataset.url = url;
-      }
-    } catch (_) {}
-    Stream.loadTimer = setTimeout(tick, 130);
-  };
-  tick();
+  const img = document.createElement("img");
+  img.style.cssText = "position:absolute;inset:0;width:100%;height:100%;object-fit:contain;z-index:2;background:#000";
+  img.src = "/api/devices/" + encodeURIComponent(serial) + "/mjpeg?token=" + encodeURIComponent(TOKEN) + "&t=" + Date.now();
+  const screen = $("#dScreen");
+  $("#dScreen img.mjpeg")?.remove();
+  img.className = "mjpeg";
+  screen.appendChild(img);
+  Stream.fallbackTimer = img;  // keep ref to remove later
+  Stream.gotFrame = true;
 }
 
 function stopDrawerShot() {
-  if (Stream.loadTimer) { clearTimeout(Stream.loadTimer); Stream.loadTimer = null; }
+  if (Stream.ws) { try { Stream.ws.onmessage = null; Stream.ws.close(); } catch (_) {} Stream.ws = null; }
+  if (Stream.decoder) { try { Stream.decoder.close(); } catch (_) {} Stream.decoder = null; }
+  if (Stream.watchdog) { clearTimeout(Stream.watchdog); Stream.watchdog = null; }
   Stream.serial = null;
-  const img = $("#dStreamImg");
-  if (img) {
-    try { img.onload = null; img.onerror = null; } catch (_) {}
-    // Detach to stop the multipart download.
-    img.removeAttribute("src");
-    const old = img.dataset.url;
-    if (old && old.startsWith("blob:")) URL.revokeObjectURL(old);
-    img.dataset.url = "";
-    img.classList.remove("ready");
-  }
+  Stream.gotFrame = false;
+  Stream.configured = false;
+  $("#dScreen img.mjpeg")?.remove();
+  const c = $("#dCanvas"); if (c) c.classList.remove("ready");
   setStreamBadge(null);
 }
 
@@ -750,12 +853,13 @@ async function act(serial, action, body) {
 /* tap/swipe on the screen image -> device coords (object-fit: contain) */
 function screenCoords(ev) {
   const screen = $("#dScreen");
-  const img = $("#dStreamImg");
+  const canvas = $("#dCanvas");
+  const mjpeg = $("#dScreen img.mjpeg");
   const rect = screen.getBoundingClientRect();
   const dev = state.devices.find(d => d.serial === state.selected);
   const size = (dev && dev.info && dev.info.size) || {};
-  const W = (img && img.naturalWidth) || size.width || 720;
-  const H = (img && img.naturalHeight) || size.height || 1280;
+  const W = (canvas && canvas.width) || (mjpeg && mjpeg.naturalWidth) || size.width || 720;
+  const H = (canvas && canvas.height) || (mjpeg && mjpeg.naturalHeight) || size.height || 1280;
   const boxW = rect.width, boxH = rect.height;
   const scale = Math.min(boxW / W, boxH / H);   // contain
   const drawnW = W * scale, drawnH = H * scale;
@@ -835,19 +939,50 @@ function bindUI() {
 
   // tap / swipe on the live screen
   const screen = $("#dScreen");
-  let start = null;
-  screen.addEventListener("pointerdown", ev => { start = { ...screenCoords(ev), t: Date.now() }; screen.setPointerCapture(ev.pointerId); });
-  screen.addEventListener("pointerup", async ev => {
-    if (!start || !state.selected) return;
-    const end = screenCoords(ev);
-    const dt = Date.now() - start.t;
-    const dist = Math.hypot(end.x - start.x, end.y - start.y);
-    try {
-      if (dist < 12 && dt < 500) await act(state.selected, "tap", { x: start.x, y: start.y });
-      else await act(state.selected, "swipe", { x1: start.x, y1: start.y, x2: end.x, y2: end.y, ms: Math.max(80, dt) });
-    } catch (e) { toast("bad", "Input failed", e.message); }
-    start = null;
+  // Live touch: DOWN immediately, MOVE streamed on pointermove (real-time drag),
+  // UP on release. Uses raw motionevent injection so the finger tracks the cursor.
+  let touch = null;
+  const sendTouch = (evt, c) => { if (state.selected) act(state.selected, "touch", { event: evt, x: c.x, y: c.y }).catch(() => {}); };
+  screen.addEventListener("pointerdown", ev => {
+    if (!state.selected) return;
+    screen.setPointerCapture(ev.pointerId);
+    const c = screenCoords(ev);
+    touch = { x0: c.x, y0: c.y, t: Date.now(), moved: false, last: c };
+    sendTouch("DOWN", c);
   });
+  let movePending = null, moveBusy = false;
+  const flushMove = () => {
+    if (moveBusy || !movePending) return;
+    const c = movePending; movePending = null; moveBusy = true;
+    const done = () => { moveBusy = false; if (movePending) flushMove(); };
+    if (state.selected) act(state.selected, "touch", { event: "MOVE", x: c.x, y: c.y }).then(done, done);
+    else moveBusy = false;
+  };
+  screen.addEventListener("pointermove", ev => {
+    if (!touch) return;
+    const c = screenCoords(ev);
+    if (Math.hypot(c.x - touch.x0, c.y - touch.y0) > 6) touch.moved = true;
+    touch.last = c;
+    movePending = c;
+    flushMove();
+  });
+  const endTouch = (ev) => {
+    if (!touch) return;
+    const c = screenCoords(ev);
+    const dt = Date.now() - touch.t;
+    const moved = touch.moved || Math.hypot(c.x - touch.x0, c.y - touch.y0) > 6;
+    if (state.selected) {
+      if (!moved && dt < 500) {
+        // simple tap: DOWN already sent, just lift at the same point
+        act(state.selected, "touch", { event: "UP", x: c.x, y: c.y }).catch(() => {});
+      } else {
+        act(state.selected, "touch", { event: "UP", x: c.x, y: c.y }).catch(() => {});
+      }
+    }
+    touch = null; movePending = null;
+  };
+  screen.addEventListener("pointerup", endTouch);
+  screen.addEventListener("pointercancel", ev => { if (touch && state.selected) act(state.selected, "touch", { event: "UP", x: touch.last.x, y: touch.last.y }).catch(() => {}); touch = null; movePending = null; });
 
   // apps
   $("#appsReload").onclick = loadApps;

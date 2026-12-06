@@ -536,6 +536,10 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "swipe":
             adbman.swipe(serial, int(body["x1"]), int(body["y1"]),
                          int(body["x2"]), int(body["y2"]), int(body.get("ms", 300)))
+        elif action == "touch":
+            # Low-latency raw touch injection for live drag: DOWN/MOVE.../UP.
+            ev = str(body.get("event", "")).upper()
+            adbman.motion_event(serial, ev, int(body["x"]), int(body["y"]))
         elif action == "key":
             adbman.key(serial, str(body.get("key", "home")))
         elif action == "text":
@@ -635,10 +639,13 @@ def _ws_handler_factory(manager):
 
         def pump():
             try:
-                for chunk in adbman.fmp4_stream(serial, frag_ms=70, stop=stop):
+                # Send complete Annex-B NAL units one per WS message. The client
+                # parses SPS/PPS/slices and feeds WebCodecs (AVCC) — no ffmpeg,
+                # no MSE, lowest possible latency.
+                for nal in adbman.h264_nal_stream(serial, bit_rate=6_000_000, stop=stop):
                     if stop.is_set():
                         break
-                    fut = asyncio.run_coroutine_threadsafe(websocket.send(chunk), loop)
+                    fut = asyncio.run_coroutine_threadsafe(websocket.send(nal), loop)
                     try:
                         fut.result(timeout=10)
                     except Exception:
