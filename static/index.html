@@ -984,30 +984,42 @@ function bindUI() {
   screen.addEventListener("pointerup", endTouch);
   screen.addEventListener("pointercancel", ev => { if (touch && state.selected) act(state.selected, "touch", { event: "UP", x: touch.last.x, y: touch.last.y }).catch(() => {}); touch = null; movePending = null; });
 
-  // Mouse wheel -> device scroll (a vertical swipe). Wheel notches are
+  // Wheel / touchpad scroll -> device scroll (a swipe). Both axes are
   // accumulated and flushed as one smooth swipe shortly after they stop, so a
-  // fast scroll becomes a single natural fling instead of many tiny taps.
-  let wheelAccum = 0, wheelTimer = null;
+  // fast scroll (or a trackpad two-finger fling) becomes a single natural fling
+  // instead of many tiny taps. The dominant axis decides the swipe direction,
+  // so a trackpad two-finger horizontal scroll pans left/right on the device.
+  let wheelDX = 0, wheelDY = 0, wheelTimer = null;
   const flushWheel = () => {
-    const dy = wheelAccum; wheelAccum = 0; wheelTimer = null;
-    if (!state.selected || !dy) return;
+    const dx = wheelDX, dy = wheelDY; wheelDX = 0; wheelDY = 0; wheelTimer = null;
+    if (!state.selected || (!dx && !dy)) return;
     const dev = state.devices.find(d => d.serial === state.selected);
     const info = (dev && dev.info && dev.info.size) || {};
-    const H = info.height || 1280;
-    const cx = Math.round((info.width || 720) / 2);
-    // dy > 0 (wheel down) => content scrolls down => finger moves UP.
-    const dist = Math.max(-H * 0.7, Math.min(H * 0.7, -dy));
-    const y1 = Math.round(H / 2 - dist / 2);
-    const y2 = Math.round(H / 2 + dist / 2);
-    const ms = Math.max(60, Math.min(400, Math.abs(dist)));
-    act(state.selected, "swipe", { x1: cx, y1, x2: cx, y2, ms }).catch(() => {});
+    const W = info.width || 720, H = info.height || 1280;
+    const cx = Math.round(W / 2), cy = Math.round(H / 2);
+    let x1, y1, x2, y2;
+    if (Math.abs(dx) >= Math.abs(dy)) {
+      // horizontal: dx > 0 (content right) => finger moves LEFT
+      const dist = Math.max(-W * 0.7, Math.min(W * 0.7, -dx));
+      x1 = Math.round(cx - dist / 2); x2 = Math.round(cx + dist / 2);
+      y1 = y2 = cy;
+    } else {
+      // vertical: dy > 0 (content down) => finger moves UP
+      const dist = Math.max(-H * 0.7, Math.min(H * 0.7, -dy));
+      y1 = Math.round(cy - dist / 2); y2 = Math.round(cy + dist / 2);
+      x1 = x2 = cx;
+    }
+    const span = Math.abs(x1 - x2) + Math.abs(y1 - y2);
+    const ms = Math.max(60, Math.min(400, span));
+    act(state.selected, "swipe", { x1, y1, x2, y2, ms }).catch(() => {});
   };
   screen.addEventListener("wheel", ev => {
     if (!state.selected) return;
     ev.preventDefault();
     // normalise: line/page modes to pixels
     const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? 400 : 1;
-    wheelAccum += ev.deltaY * unit;
+    wheelDX += (ev.deltaX || 0) * unit;
+    wheelDY += (ev.deltaY || 0) * unit;
     if (!wheelTimer) wheelTimer = setTimeout(flushWheel, 70);
   }, { passive: false });
 

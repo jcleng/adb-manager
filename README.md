@@ -108,8 +108,10 @@ How it works:
   IDRs) is what gives full frame rate.
 - **Touch input:** pointer drags are injected as a live stream of `input motionevent DOWN/MOVE/UP`
   through a **persistent `adb shell`** (one per device), so the finger tracks the cursor at ~0 ms
-  send latency instead of one process (and one `swipe` command) per gesture. The **mouse wheel** is
-  mapped to vertical scrolling (wheel notches are coalesced into one proportional swipe).
+  send latency instead of one process (and one `swipe` command) per gesture. The **mouse wheel /
+  trackpad** scrolls the device on both axes (vertical wheel and trackpad two-finger horizontal
+  scroll); notches are coalesced into one proportional swipe, and the dominant axis picks the swipe
+  direction.
 - **Fallbacks:** if WebCodecs is unavailable (non-secure context / old browser) or the stream stalls,
   it degrades automatically to a shared **MJPEG** (`multipart/x-mixed-replace`) view, and then to
   screenshot polling — the drawer is never blank.
